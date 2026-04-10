@@ -1,11 +1,12 @@
-import sqlite3
 import os
+import sqlite3
 
-# Ensure database directory exists
-os.makedirs('DataBase', exist_ok=True)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.normpath(os.path.join(BASE_DIR, "../DataBase"))
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "expenses.db")
 
-# Connect to the database
-conn = sqlite3.connect('DataBase/expenses.db')
+conn = sqlite3.connect(DB_PATH)
 c = conn.cursor()
 
 # Create users table
@@ -17,9 +18,10 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT UNIQUE NOT NULL
 )
 """)
+
 # Create budget table
 c.execute("""
-    CREATE TABLE IF NOT EXISTS budgettbl (
+CREATE TABLE IF NOT EXISTS budgettbl (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
     period TEXT NOT NULL,
@@ -52,26 +54,20 @@ CREATE TABLE IF NOT EXISTS profile (
 )
 """)
 
-
-c.execute("SELECT COUNT(*) FROM profile")
-count = c.fetchone()[0]
 c.execute("""
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
-    type TEXT NOT NULL,          
+    type TEXT NOT NULL,
     message TEXT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     is_read INTEGER DEFAULT 0
 )
 """)
 
-c = conn.cursor()
 c.execute("DELETE FROM expenses WHERE date IS NULL OR TRIM(date) = ''")
 
-print("✅ Cleaned invalid rows")
-
-
-# Save and close
 conn.commit()
 conn.close()
+
+print(f"Database initialized at {DB_PATH}")

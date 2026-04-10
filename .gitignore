@@ -1,2 +1,18 @@
+# Python cache files
 *.pyc
 __pycache__/
+
+# Environment / secrets
+.env
+
+# Local SQLite database
+DataBase/*.db
+
+# Uploaded assets and runtime files
+Frontend/Assets/uploads/
+
+# VS Code workspace settings
+.vscode/
+
+# OS generated files
+.DS_Store

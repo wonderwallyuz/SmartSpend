@@ -1,17 +1,12 @@
 import os
 import sqlite3
-from flask import Flask, render_template, request, flash, session, json, jsonify
-from flask import redirect, url_for
-from ML.MLmodel import categorize_expense
-from flask import session
-from flask import session, redirect, url_for, flash
 import csv
+import json
 from datetime import datetime
-from werkzeug.utils import secure_filename 
-from ML.MLmodel import categorize_expense, generate_smartspend_insights
-from flask import Flask, render_template, jsonify, request, redirect, url_for
+from collections import defaultdict
+from flask import Flask, render_template, request, flash, session, jsonify, redirect, url_for
 from werkzeug.utils import secure_filename
-
+from ML.MLmodel import categorize_expense, generate_smartspend_insights
 
 # --- Paths ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -29,29 +24,47 @@ app = Flask(
 )
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-app.secret_key = "secret123"
+app.secret_key = os.getenv("FLASK_SECRET_KEY", "secret123")
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
 # --- Helper: Database connection ---
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
+def get_db_connection():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
+get_db = get_db_connection
+
 # --- Helper: Save notification ---
-def save_notification(user_id, notif_type, message):
-    conn = get_db()
+DAILY_REMINDER_MESSAGE = "📅 Don’t forget to log your daily expenses to keep SmartSpend insights accurate!"
+
+def save_notification(user_id, notif_type, message, dedupe=True):
+    conn = get_db_connection()
     cur = conn.cursor()
+
+    if dedupe:
+        cur.execute("""
+            SELECT id FROM notifications
+            WHERE user_id = ? AND message = ?
+              AND DATE(created_at) = DATE('now')
+        """, (user_id, message))
+        if cur.fetchone():
+            conn.close()
+            return
+
     cur.execute("""
-        INSERT INTO notifications (user_id, type, message)
-        VALUES (?, ?, ?)
+        INSERT INTO notifications (user_id, type, message, created_at, is_read)
+        VALUES (?, ?, ?, datetime('now'), 0)
     """, (user_id, notif_type, message))
     conn.commit()
     conn.close()
 
-# --- Helper: Fetch all user notifications ---
+
 # --- Helper: Fetch all user notifications ---
 def get_user_notifications(user_id):
-    conn = get_db()
+    conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("""
         SELECT id, type, message, created_at, is_read
@@ -66,37 +79,12 @@ def get_user_notifications(user_id):
 
 # --- Helper: Total spent ---
 def get_total_spent(user_id):
-    conn = get_db()
+    conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT SUM(amount) FROM expenses WHERE user_id = ?", (user_id,))
     total = cur.fetchone()[0] or 0
     conn.close()
     return total
-
-
-# --- Helper: Save notification (with duplicate check) ---
-def save_notification(user_id, notif_type, message):
-    conn = get_db()
-    cur = conn.cursor()
-
-    # ✅ Prevent duplicates (same message created today)
-    cur.execute("""
-        SELECT id FROM notifications
-        WHERE user_id = ? AND message = ? 
-          AND DATE(created_at) = DATE('now')
-    """, (user_id, message))
-    existing = cur.fetchone()
-
-    if existing:
-        conn.close()
-        return  # Skip saving duplicate
-
-    cur.execute("""
-        INSERT INTO notifications (user_id, type, message, is_read, created_at)
-        VALUES (?, ?, ?, 0, datetime('now'))
-    """, (user_id, notif_type, message))
-    conn.commit()
-    conn.close()
 
 
 # --- Route: Generate and Save Notifications ---
@@ -205,20 +193,18 @@ def generate_notifications():
         generated.append(msg)
 
     # --- Daily reminder (only once per day) ---
-    today = datetime.now().date()
-    conn = get_db()
+    conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("""
         SELECT id FROM notifications
-        WHERE user_id = ? AND message LIKE '📅 Don%log%' AND DATE(created_at) = ?
-    """, (user_id, today))
+        WHERE user_id = ? AND message = ? AND DATE(created_at) = DATE('now')
+    """, (user_id, DAILY_REMINDER_MESSAGE))
     reminder_exists = cur.fetchone()
     conn.close()
 
     if not reminder_exists:
-        msg = "📅 Don’t forget to log your daily expenses to keep SmartSpend insights accurate!"
-        save_notification(user_id, "tip", msg)
-        generated.append(msg)
+        save_notification(user_id, "tip", DAILY_REMINDER_MESSAGE)
+        generated.append(DAILY_REMINDER_MESSAGE)
 
     return jsonify({
         "message": f"Notifications generated based on your {period} budget",
@@ -419,7 +405,7 @@ def reports_insights():
 
 
 @app.route('/upload')
-def index():
+def upload():
     # ✅ Check if user is logged in
     if "user_id" not in session:
         flash("Please log in first!", "warning")
@@ -601,11 +587,23 @@ def submit_expense():
         return redirect(url_for("login"))
 
     user_id = session["user_id"]
-    desc = request.form.get('desc')
-    amount = float(request.form.get('amount'))
-    date = request.form.get('date')
+    desc = (request.form.get('desc') or "").strip()
+    amount_raw = (request.form.get('amount') or "").strip()
+    date = (request.form.get('date') or "").strip()
 
-    # Categorize automatically
+    if not desc or not amount_raw:
+        flash("Please provide a description and amount for the expense.", "warning")
+        return redirect(url_for("upload"))
+
+    try:
+        amount = float(amount_raw)
+    except ValueError:
+        flash("Invalid expense amount.", "error")
+        return redirect(url_for("upload"))
+
+    if not date:
+        date = datetime.now().strftime("%Y-%m-%d")
+
     category = categorize_expense(desc, amount)
 
     conn = sqlite3.connect(DB_PATH)
@@ -636,7 +634,7 @@ def submit_expense():
     conn.close()
     generate_notifications()
     flash("Expense added successfully!", "success")
-    return redirect(url_for('index', total_spent=total_spent))
+    return redirect(url_for('upload', total_spent=total_spent))
 
 
 # =========================
@@ -714,10 +712,10 @@ def help():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     username = session.get('username')
-    user_id = session["user_id"]
-    if not username:
-        # If user is not logged in, redirect them to login or show error
-        flash("You must be logged in to view dashboard.", "error")
+    user_id = session.get('user_id')
+    if not username or not user_id:
+        flash("You must be logged in to view this page.", "error")
+        conn.close()
         return redirect(url_for('login'))
     
     role = session.get("role")  # ✅ Use session first — faster
@@ -727,7 +725,8 @@ def help():
         row = c.fetchone()
         role = row[0] if row and row[0] else "User"
         session["role"] = role  # 🔁 Cache it in session for next time
-    return render_template("help.html", username=username,role=role)
+    conn.close()
+    return render_template("help.html", username=username, role=role)
 
 
 
@@ -739,9 +738,11 @@ def help():
 def logout():
     username = session.get('username')
     if not username:
-        # If user is not logged in, redirect them to login or show error
         flash("You must be logged in to view dashboard.", "error")
         return redirect(url_for('login'))
+
+    session.clear()
+    flash("You have been logged out.", "success")
     return render_template("logout.html", username=username)
 
 
@@ -774,17 +775,22 @@ def submit_budget():
         return redirect(url_for("login"))
 
     user_id = session["user_id"]
-    period = request.form.get('period')
-    amount_str = request.form.get('amount')
-    date = request.form.get('date')
+    period = (request.form.get('period') or "").strip()
+    amount_str = (request.form.get('amount') or "").strip()
+    date = (request.form.get('date') or "").strip()
 
-    if not (period and amount_str and date):
-        return "Missing form data", 400
+    if not period or not amount_str:
+        flash("Please provide a budget period and amount.", "error")
+        return redirect(url_for("upload"))
+
+    if not date:
+        date = datetime.now().strftime("%Y-%m-%d")
 
     try:
         new_amount = float(amount_str)
     except ValueError:
-        return "Invalid amount", 400
+        flash("Invalid budget amount.", "error")
+        return redirect(url_for("upload"))
 
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -820,18 +826,21 @@ def upload_csv():
 
     if 'file' not in request.files:
         flash("No file part in the request.", "error")
-        return redirect(url_for("index"))
+        return redirect(url_for("upload"))
 
     file = request.files['file']
     if file.filename == '':
         flash("No selected file.", "error")
-        return redirect(url_for("index"))
+        return redirect(url_for("upload"))
 
     filename = secure_filename(file.filename)
-    filepath = os.path.join(BASE_DIR, filename)
+    if not filename:
+        flash("Invalid file name.", "error")
+        return redirect(url_for("upload"))
+
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
     file.save(filepath)
 
-    from datetime import datetime
     entries = []
 
     # Parse CSV or TXT
@@ -889,7 +898,7 @@ def upload_csv():
         save_notification(user_id, "error", f"⚠️ {msg}")
 
     os.remove(filepath)
-    return redirect(url_for("index"))
+    return redirect(url_for("upload"))
 
 
 @app.route('/get_spending_data')
@@ -968,14 +977,6 @@ ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif"}
 
 # --- Create upload directory if not exist ---
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-
-# --- DB Connection Function ---
-def get_db_connection():
-    if not os.path.exists(DB_PATH):
-        raise FileNotFoundError(f"Database not found at {DB_PATH}")
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 # --- File validation ---
 def allowed_file(filename):
